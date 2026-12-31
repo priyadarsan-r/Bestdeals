@@ -1,0 +1,75 @@
+name: Product Reel
+
+# Manual only on purpose: do not arm a schedule until your product queue
+# and secrets are ready, or every run fails / posts the same product.
+# When ready, uncomment the schedule and add queue logic (see README).
+on:
+  workflow_dispatch:
+    inputs:
+      product:
+        description: "Product folder under products/"
+        required: true
+        default: "example"
+      provider:
+        description: "Anime model provider"
+        required: true
+        default: "auto"
+        type: choice
+        options: [auto, cloudflare, pollinations, manual]
+  # schedule:
+  #   - cron: "30 13 * * *"   # 7:00 PM IST daily
+
+permissions:
+  contents: read
+
+jobs:
+  make-reel:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install FFmpeg and fonts
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg fonts-dejavu-core
+
+      - name: Cache rembg model
+        uses: actions/cache@v4
+        with:
+          path: ~/.rembg
+          key: rembg-u2net-human-seg-v1
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+
+      - name: Generate placeholder photos for the example product
+        if: inputs.product == 'example'
+        run: |
+          if [ ! -f products/example/package.jpg ]; then
+            python src/make_placeholders.py
+          fi
+
+      - name: Make the reel
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: >
+          python src/make_reel.py
+          --product-dir "products/${{ inputs.product }}"
+          --provider "${{ inputs.provider }}"
+          --out-dir output
+
+      - name: Upload reel, cover and caption
+        uses: actions/upload-artifact@v4
+        with:
+          name: product-reel-${{ inputs.product }}
+          path: |
+            output/reel.mp4
+            output/cover.jpg
+            output/caption.txt
+            output/anime-cutout.png
+          retention-days: 14
