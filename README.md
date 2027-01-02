@@ -1,96 +1,80 @@
-# Product Reel — free, in GitHub Actions
+# Bestdeals — GitHub-First Affiliate Reel Pipeline
 
-Makes a 12-second vertical product reel in the reference format:
+Everything lives in Git + GitHub Actions, with **no always-on backend servers** (no FastAPI, PostgreSQL, Redis, or MinIO required). Heavy GPU inference (FASHN VTON 1.5, saree editing, Wan2.2 image-to-video) is optionally called via **pay-per-second serverless GPU endpoints**, and final MP4s are hosted on public object storage (Cloudflare R2 / S3) so Meta's Graph API can fetch and publish Reels on schedule.
 
-1. **Hook** — product package photo, anime model wearing the outfit slides in, big two-line title
-2. **Detail** — close-up photo with a slow zoom and detail bullets
-3. **Full look** — flat-lay photo, slow zoom
-4. **CTA** — try-on/package photo, anime model, `COMMENT LINK` pill
+## Architecture
 
-Output: `output/reel.mp4` (1080×1920), `output/cover.jpg`, `output/caption.txt`.
-In Actions these are uploaded as a workflow artifact you can download.
+1. **Ingest & Generate ([`ingest-and-generate.yml`](.github/workflows/ingest-and-generate.yml))**
+   - Triggered by opening/labeling a **GitHub Issue** with the [`Add Product to Reel Queue`](.github/ISSUE_TEMPLATE/add-product.yml) form, or manually via `workflow_dispatch`.
+   - [`src/ingest_product.py`](src/ingest_product.py) fetches OpenGraph metadata (gracefully falling back to supplied direct image URLs if a marketplace blocks scraping), downloads up to 4 images into `products/<slug>/`, classifies garment type (`saree` vs `kurti`/`dress`/`top`), adds affiliate disclosure, and enrolls the product in [`queue.json`](queue.json).
+   - Generates the vertical `1080×1920` Reel:
+     - **`free-reel` mode (default):** uses [`src/make_reel.py`](src/make_reel.py) (Pillow + `rembg` + FFmpeg, anime model via `anime.png`, Cloudflare Workers AI, or Pollinations).
+     - **`serverless-gpu` mode:** uses [`src/gpu_vton.py`](src/gpu_vton.py) to route `saree` → `SAREE_API_URL` and other garments → `VTON_API_URL` (e.g., FASHN VTON 1.5), runs basic automated quality checks with retries, optionally calls `VIDEO_API_URL` (e.g., Wan2.2 I2V), and normalizes to `1080×1920` H.264/AAC via FFmpeg.
+   - Uploads `reel.mp4` and `cover.jpg` to public R2/S3 via [`src/upload_storage.py`](src/upload_storage.py) (when storage secrets are configured).
+   - Updates `queue.json` (`needs_review` by default so broken AI outputs are never auto-posted; `ready` if `auto_approve=true` and upload succeeded) and refreshes [`docs/catalog.json`](docs/catalog.json).
 
-## The honest part: the anime model
+2. **Scheduled Publisher ([`publish-scheduled.yml`](.github/workflows/publish-scheduled.yml))**
+   - Picks the next `ready` item from `queue.json` (exits cleanly if empty).
+   - [`src/publish_social.py`](src/publish_social.py) verifies the public HTTPS MP4 URL and executes the 3-step Meta Graph API Reels publish flow (`media` → poll status → `media_publish`).
+   - Marks the item `posted` (storing `ig_media_id`, `ig_permalink`, `posted_at`) or `failed` with `last_error`, and refreshes `docs/catalog.json`.
+   - `schedule:` is commented out on purpose until you configure secrets and verify a manual run.
 
-The reference reel's anime girl wears the *exact* kurti — same embroidery,
-same skirt. That needs an **image-editing** model that can see your product
-photo. Your free options, best first:
+3. **Optional Bio-Link Showroom ([`docs/index.html`](docs/index.html))**
+   - Enable **GitHub Pages → Deploy from branch `main`, folder `/docs`** for a zero-backend affiliate link catalog driven by `docs/catalog.json`.
 
-| Route | Cost | Exact design? | How |
-|---|---|---|---|
-| **Cloudflare Workers AI** (FLUX.2 klein 4B) | Free daily allowance (10,000 neurons/day; roughly 90 edits/day at 1024px by published rates) | Close — it uses your product photo as a reference | Fully automatic in Actions. Needs a free Cloudflare account + API token in GitHub Secrets |
-| **Manual anime.png** | Free | Best | Generate the anime girl yourself in the Gemini app (free with limits) from the product photo, save as `anime.png` in the product folder. Actions does everything else |
-| **Pollinations** | Free, no key | No — text-to-image only, design is invented, small logo baked in, ~45s between images | Fully automatic fallback, no secrets |
-| Gemini image API | ~$0.034/image, **no free API tier** | Best | Only if you later want full automation at top quality |
+The original manual workflow ([`product-reel.yml`](.github/workflows/product-reel.yml)) is kept intact for quick single-product renders.
 
-Default (`--provider auto`): `anime.png` if present → Cloudflare if its
-secrets exist → Pollinations.
+## Repository Secrets
 
-### Prompt for the manual / Gemini route
+Add secrets under **Settings → Secrets and variables → Actions** as you enable each layer:
 
-Upload the product photo and use:
+| Layer | Secrets | Notes |
+|---|---|---|
+| Free reel generation | `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN` | Optional — free daily allowance for FLUX.2 klein 4B |
+| Public video storage (required for IG posting) | `S3_ENDPOINT_URL`, `S3_BUCKET`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `S3_PUBLIC_BASE_URL`, `S3_REGION` (optional, default `auto`) | Cloudflare R2 recommended (public HTTPS URL for Meta Graph API) |
+| Instagram auto-posting | `IG_USER_ID`, `IG_ACCESS_TOKEN`, `IG_GRAPH_VERSION` (optional, default `v21.0`) | Business/Creator account + `instagram_content_publish` permission |
+| Serverless GPU (optional) | `VTON_API_URL`, `SAREE_API_URL`, `VIDEO_API_URL`, `GPU_API_TOKEN` | HTTP wrappers around FASHN VTON 1.5 / saree workflow / Wan2.2 I2V |
 
-> Create a full-body anime illustration of a young woman with long wavy black
-> hair wearing EXACTLY the outfit in this photo. Keep the same colours,
-> neckline, sleeve length, embroidery pattern and placement, and the same
-> bottom garment. Standing pose, head to shoes fully visible, plain pure
-> white background, clean anime style, no text, no logo, no package.
+### Serverless GPU endpoint contract (`src/gpu_vton.py`)
 
-Save the result as `products/<name>/anime.png`. The pipeline removes the
-white background itself (rembg), so you do not need a transparent PNG.
+- `VTON_API_URL` / `SAREE_API_URL`: `POST` JSON `{ "garment_image_b64", "garment_type", "prompt", "seed" }` → return raw `image/*` bytes **or** JSON `{ "image_b64": "..." }` / `{ "image_url": "https://..." }`.
+- `VIDEO_API_URL` (optional): `POST` JSON `{ "image_b64", "prompt", "seed" }` → return raw `video/mp4` bytes **or** JSON `{ "video_b64": "..." }` / `{ "video_url": "https://..." }`.
 
-## Setup
+## Queue Lifecycle (`queue.json`)
 
-1. Create a GitHub repo and push this folder's contents to it.
-2. For the Cloudflare route: create a free Cloudflare account →
-   Workers AI → create an API token with Workers AI permissions →
-   add repo secrets (Settings → Secrets and variables → Actions):
-   - `CLOUDFLARE_ACCOUNT_ID`
-   - `CLOUDFLARE_API_TOKEN`
-   Never put tokens in code or chat.
-3. Add a product: copy `products/example/` to `products/<your-product>/`,
-   replace the photos and edit `product.json`:
-   - `package.jpg` — outfit in packet / main product shot (required)
-   - `detail.jpg` — embroidery/fabric close-up (optional)
-   - `flatlay.jpg` — full outfit laid out (optional, also used as the
-     Cloudflare reference image, so make this the clearest full-outfit shot)
-   - `tryon.jpg` — worn/mirror shot (optional)
-   - `anime.png` — only for the manual route (optional)
-   - `music.mp3` — optional royalty-free track. Licensed/trending audio
-     cannot be baked in by Actions; either commit a royalty-free track or
-     add the trending sound in the Instagram app before posting.
-4. Actions tab → **Product Reel** → Run workflow → product folder name →
-   download the artifact when it finishes.
-
-Test without real photos first: `python src/make_placeholders.py` draws
-placeholder product images into `products/example/`.
-
-## Run locally
+`pending` → `needs_review` (inspect artifact / URL) → change to `ready` → `posted` (or `failed`).
 
 ```sh
-pip install -r requirements.txt   # plus ffmpeg on your PATH
-python src/make_reel.py --product-dir products/example --provider auto
+python src/queue_manager.py validate
+python src/queue_manager.py next --status ready
+python src/queue_manager.py update --slug black-bodycon-dress --status ready
+python src/queue_manager.py export-catalog --out docs/catalog.json
 ```
 
-## Going daily + auto-posting (next step, not included)
+## Run Locally
 
-- Add a queue file listing product folders, pick the next unposted one per
-  run, and only then uncomment the `schedule:` in the workflow. Do not arm
-  a schedule before the queue and secrets exist.
-- Auto-posting needs your Meta app token (`IG_USER_ID` / `IG_ACCESS_TOKEN`
-  secrets), a public URL for the MP4 (Meta fetches it), and the Graph API
-  publish sequence. That is the same pattern as an existing Instagram
-  pipeline — reuse it rather than adding a second posting path.
-- `COMMENT LINK` only works if a comment-to-DM automation is actually live
-  for that post. Until it is, use a bio-link CTA instead of promising a DM.
+```sh
+pip install -r requirements.txt   # plus ffmpeg on PATH
 
-## Notes
+# 1. Ingest a product link / direct image URLs
+python src/ingest_product.py \
+  --product-name "Maroon Banarasi Silk Saree" \
+  --image-urls "https://example.com/saree.jpg" \
+  --affiliate-url "https://example.com/aff" \
+  --price "Rs 799" \
+  --enqueue
 
-- Reference images sent to Cloudflare are resized below 512×512, as that
-  model requires; fine embroidery detail can soften. The manual route keeps
-  full detail.
-- Check the first render frame by frame before trusting the format: title
-  clear of Instagram's top/bottom UI, model not covering the product,
-  CTA pill above the caption area.
-- Only use product photos you have the right to post, and do not copy
-  another creator's reel, caption or model image.
+# 2. Generate a free reel (existing pipeline)
+python src/make_reel.py --product-dir products/maroon-banarasi-silk-saree --provider auto
+
+# 3. Dry-run storage upload and Instagram publish
+python src/upload_storage.py --slug maroon-banarasi-silk-saree --dry-run
+python src/publish_social.py --video-url https://example-bucket.r2.dev/reels/maroon-banarasi-silk-saree/reel.mp4 --caption "Test" --dry-run
+```
+
+## Licensing & Compliance Notes
+
+- **FASHN VTON 1.5 & Wan2.2** weights are Apache-2.0 (commercial OK), **but** `fashn-human-parser` inherits the NVIDIA Source Code License (research/non-commercial leaning). For commercial affiliate marketing, keep FASHN in maskless mode without `fashn-human-parser` or use an MIT-licensed parser (e.g., `segformer_b2_clothes`).
+- `ingest_product.py` automatically adds an affiliate disclosure when `affiliate_url` is set and defaults CTAs to `LINK IN BIO` (only switch to `COMMENT LINK` once DM automation is live).
+- Only use product images you have the right to post.
+- Do not commit licensed/trending music; add trending audio in the Instagram app or commit a royalty-free `assets/music.mp3`.

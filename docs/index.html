@@ -1,0 +1,222 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Bestdeals — Curated Women's Fashion Finds</title>
+  <style>
+    :root {
+      --bg: #faf7f5;
+      --card: #ffffff;
+      --text: #1f1a1c;
+      --muted: #6c5f64;
+      --accent: #b83260;
+      --border: #eadfe3;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.45;
+    }
+    header {
+      max-width: 960px;
+      margin: 0 auto;
+      padding: 2rem 1.25rem 1rem;
+      text-align: center;
+    }
+    header h1 {
+      margin: 0 0 0.4rem;
+      font-size: 1.75rem;
+      letter-spacing: -0.02em;
+    }
+    .disclosure {
+      margin: 0.25rem auto 0;
+      max-width: 600px;
+      font-size: 0.85rem;
+      color: var(--muted);
+    }
+    .filters {
+      display: flex;
+      gap: 0.5rem;
+      justify-content: center;
+      flex-wrap: wrap;
+      margin-top: 1.25rem;
+    }
+    .filters button {
+      border: 1px solid var(--border);
+      background: var(--card);
+      color: var(--text);
+      padding: 0.4rem 0.9rem;
+      border-radius: 999px;
+      cursor: pointer;
+      font-size: 0.9rem;
+    }
+    .filters button.active {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+    }
+    main {
+      max-width: 960px;
+      margin: 0 auto;
+      padding: 1rem 1.25rem 3rem;
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+      gap: 1.1rem;
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+    }
+    .card img {
+      width: 100%;
+      aspect-ratio: 3 / 4;
+      object-fit: cover;
+      background: #f0e8eb;
+      display: block;
+    }
+    .card-body {
+      padding: 0.9rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.35rem;
+      flex: 1;
+    }
+    .tag {
+      font-size: 0.72rem;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--accent);
+      font-weight: 600;
+    }
+    .title {
+      font-weight: 600;
+      font-size: 1rem;
+      margin: 0;
+    }
+    .price {
+      color: var(--muted);
+      font-size: 0.92rem;
+    }
+    .actions {
+      margin-top: auto;
+      padding-top: 0.65rem;
+      display: flex;
+      gap: 0.5rem;
+    }
+    .btn {
+      flex: 1;
+      text-align: center;
+      text-decoration: none;
+      font-size: 0.88rem;
+      font-weight: 600;
+      padding: 0.55rem 0.6rem;
+      border-radius: 8px;
+      background: var(--accent);
+      color: #fff;
+    }
+    .btn.secondary {
+      background: transparent;
+      color: var(--text);
+      border: 1px solid var(--border);
+    }
+    .empty {
+      grid-column: 1 / -1;
+      text-align: center;
+      color: var(--muted);
+      padding: 3rem 1rem;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Bestdeals Finds</h1>
+    <p class="disclosure" id="disclosure">
+      This page contains affiliate links. We may earn a small commission at no extra cost to you.
+    </p>
+    <div class="filters" id="filters"></div>
+  </header>
+  <main id="grid">
+    <p class="empty">Loading curated finds…</p>
+  </main>
+
+  <script>
+    const grid = document.getElementById("grid");
+    const filtersEl = document.getElementById("filters");
+    const disclosureEl = document.getElementById("disclosure");
+    let allItems = [];
+    let activeCategory = "all";
+
+    function render() {
+      const filtered = activeCategory === "all"
+        ? allItems
+        : allItems.filter(i => (i.garment_type || "other") === activeCategory);
+
+      if (!filtered.length) {
+        grid.innerHTML = `<p class="empty">No published affiliate links yet. Add items to <code>queue.json</code> with an <code>affiliate_url</code> to populate this page.</p>`;
+        return;
+      }
+
+      grid.innerHTML = filtered.map(item => {
+        const img = item.cover_url
+          ? `<img src="${escapeAttr(item.cover_url)}" alt="${escapeAttr(item.product_name)}" loading="lazy" />`
+          : `<img alt="${escapeAttr(item.product_name)}" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='300' height='400'%3E%3Crect width='100%25' height='100%25' fill='%23f0e8eb'/%3E%3C/svg%3E" />`;
+        const reelBtn = item.ig_permalink
+          ? `<a class="btn secondary" href="${escapeAttr(item.ig_permalink)}" target="_blank" rel="noopener">Reel</a>`
+          : "";
+        return `
+          <article class="card">
+            ${img}
+            <div class="card-body">
+              <span class="tag">${escapeHtml(item.garment_type || "find")}</span>
+              <h2 class="title">${escapeHtml(item.product_name)}</h2>
+              ${item.price ? `<div class="price">${escapeHtml(item.price)}</div>` : ""}
+              <div class="actions">
+                <a class="btn" href="${escapeAttr(item.affiliate_url)}" target="_blank" rel="nofollow sponsored noopener">Shop Link</a>
+                ${reelBtn}
+              </div>
+            </div>
+          </article>`;
+      }).join("");
+    }
+
+    function escapeHtml(str) {
+      return String(str).replace(/[&<>"']/g, s => ({
+        "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+      }[s]));
+    }
+    function escapeAttr(str) { return escapeHtml(str); }
+
+    fetch("./catalog.json")
+      .then(r => r.json())
+      .then(data => {
+        if (data.disclosure) disclosureEl.textContent = data.disclosure;
+        allItems = Array.isArray(data.items) ? data.items : [];
+        const cats = ["all", ...new Set(allItems.map(i => i.garment_type || "other"))];
+        if (cats.length > 1) {
+          filtersEl.innerHTML = cats.map(c =>
+            `<button class="${c === activeCategory ? "active" : ""}" data-cat="${escapeAttr(c)}">${escapeHtml(c)}</button>`
+          ).join("");
+          filtersEl.addEventListener("click", e => {
+            const btn = e.target.closest("button[data-cat]");
+            if (!btn) return;
+            activeCategory = btn.dataset.cat;
+            filtersEl.querySelectorAll("button").forEach(b => b.classList.toggle("active", b === btn));
+            render();
+          });
+        }
+        render();
+      })
+      .catch(() => {
+        grid.innerHTML = `<p class="empty">Could not load catalog.json.</p>`;
+      });
+  </script>
+</body>
+</html>

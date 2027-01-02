@@ -1,0 +1,304 @@
+name: Ingest & Generate Reel
+
+on:
+  workflow_dispatch:
+    inputs:
+      slug:
+        description: "Product slug under products/ (leave blank to derive from product name)"
+        required: false
+        default: ""
+      product_name:
+        description: "Product name (required for new products)"
+        required: false
+        default: ""
+      garment_type:
+        description: "Garment route (saree uses SAREE_API_URL in serverless-gpu mode)"
+        required: false
+        default: "auto"
+        type: choice
+        options: [auto, dress, kurti, saree, lehenga, top, ethnic]
+      source_url:
+        description: "Product page URL (best-effort metadata/image extraction)"
+        required: false
+        default: ""
+      image_urls:
+        description: "Comma-separated direct image URLs (recommended fallback)"
+        required: false
+        default: ""
+      affiliate_url:
+        description: "Affiliate link"
+        required: false
+        default: ""
+      price:
+        description: "Display price (e.g. Rs 799)"
+        required: false
+        default: ""
+      description:
+        description: "Outfit description for generation prompts"
+        required: false
+        default: ""
+      render_mode:
+        description: "free-reel = existing make_reel.py; serverless-gpu = VTON/Saree + Wan2.2 endpoints"
+        required: false
+        default: "free-reel"
+        type: choice
+        options: [free-reel, serverless-gpu]
+      provider:
+        description: "Anime model provider (used when render_mode is free-reel)"
+        required: false
+        default: "auto"
+        type: choice
+        options: [auto, cloudflare, pollinations, manual]
+      auto_approve:
+        description: "Set queue status to 'ready' immediately when R2/S3 upload succeeds (otherwise 'needs_review')"
+        required: false
+        default: false
+        type: boolean
+  issues:
+    types: [opened, labeled]
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: bestdeals-queue
+  cancel-in-progress: false
+
+jobs:
+  ingest-and-generate:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (
+        contains(github.event.issue.labels.*.name, 'add-product') &&
+        (
+          github.event.issue.user.login == github.repository_owner ||
+          github.event.issue.author_association == 'OWNER' ||
+          github.event.issue.author_association == 'MEMBER' ||
+          github.event.issue.author_association == 'COLLABORATOR'
+        )
+      )
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install FFmpeg and fonts
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg fonts-dejavu-core
+
+      - name: Cache rembg model
+        uses: actions/cache@v4
+        with:
+          path: ~/.rembg
+          key: rembg-u2net-human-seg-v1
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+
+      - name: Ingest product & update queue
+        id: ingest
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          ISSUE_BODY: ${{ github.event.issue.body }}
+          INPUT_SLUG: ${{ inputs.slug }}
+          INPUT_NAME: ${{ inputs.product_name }}
+          INPUT_GARMENT: ${{ inputs.garment_type }}
+          INPUT_SOURCE_URL: ${{ inputs.source_url }}
+          INPUT_IMAGE_URLS: ${{ inputs.image_urls }}
+          INPUT_AFFILIATE_URL: ${{ inputs.affiliate_url }}
+          INPUT_PRICE: ${{ inputs.price }}
+          INPUT_DESCRIPTION: ${{ inputs.description }}
+        run: |
+          python - <<'PY'
+          import json, os, subprocess, sys
+
+          cmd = [sys.executable, "src/ingest_product.py", "--enqueue"]
+          if os.environ["EVENT_NAME"] == "issues":
+              cmd += ["--issue-body", os.environ.get("ISSUE_BODY", "")]
+          else:
+              mapping = [
+                  ("--slug", "INPUT_SLUG"),
+                  ("--product-name", "INPUT_NAME"),
+                  ("--garment-type", "INPUT_GARMENT"),
+                  ("--source-url", "INPUT_SOURCE_URL"),
+                  ("--image-urls", "INPUT_IMAGE_URLS"),
+                  ("--affiliate-url", "INPUT_AFFILIATE_URL"),
+                  ("--price", "INPUT_PRICE"),
+                  ("--description", "INPUT_DESCRIPTION"),
+              ]
+              for flag, key in mapping:
+                  val = os.environ.get(key, "").strip()
+                  if val:
+                      cmd += [flag, val]
+
+          out = subprocess.check_output(cmd, text=True)
+          print(out)
+          meta = json.loads(out)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"slug={meta['slug']}\n")
+              fh.write(f"product_dir={meta['product_dir']}\n")
+              fh.write(f"garment_type={meta['garment_type']}\n")
+              fh.write(f"has_package={str(meta['has_package_image']).lower()}\n")
+          PY
+
+      - name: Generate reel
+        id: render
+        if: steps.ingest.outputs.has_package == 'true'
+        env:
+          RENDER_MODE: ${{ inputs.render_mode || 'free-reel' }}
+          PROVIDER: ${{ inputs.provider || 'auto' }}
+          PRODUCT_DIR: ${{ steps.ingest.outputs.product_dir }}
+          GARMENT_TYPE: ${{ steps.ingest.outputs.garment_type }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          VTON_API_URL: ${{ secrets.VTON_API_URL }}
+          SAREE_API_URL: ${{ secrets.SAREE_API_URL }}
+          VIDEO_API_URL: ${{ secrets.VIDEO_API_URL }}
+          GPU_API_TOKEN: ${{ secrets.GPU_API_TOKEN }}
+        run: |
+          set +e
+          if [ "$RENDER_MODE" = "serverless-gpu" ]; then
+            python src/gpu_vton.py \
+              --product-dir "$PRODUCT_DIR" \
+              --garment-type "$GARMENT_TYPE" \
+              --out-dir output
+            RC=$?
+          else
+            python src/make_reel.py \
+              --product-dir "$PRODUCT_DIR" \
+              --provider "$PROVIDER" \
+              --out-dir output
+            RC=$?
+          fi
+          set -e
+          echo "exit_code=$RC" >> "$GITHUB_OUTPUT"
+          if [ "$RC" -eq 2 ]; then
+            echo "status=needs_review" >> "$GITHUB_OUTPUT"
+            echo "Quality check flagged output for human review."
+          elif [ "$RC" -ne 0 ]; then
+            echo "status=failed" >> "$GITHUB_OUTPUT"
+            exit "$RC"
+          else
+            echo "status=generated" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check storage secrets
+        id: storage_cfg
+        env:
+          S3_ENDPOINT_URL: ${{ secrets.S3_ENDPOINT_URL }}
+          S3_BUCKET: ${{ secrets.S3_BUCKET }}
+          S3_ACCESS_KEY_ID: ${{ secrets.S3_ACCESS_KEY_ID }}
+          S3_SECRET_ACCESS_KEY: ${{ secrets.S3_SECRET_ACCESS_KEY }}
+          S3_PUBLIC_BASE_URL: ${{ secrets.S3_PUBLIC_BASE_URL }}
+        run: |
+          if [ -n "$S3_ENDPOINT_URL" ] && [ -n "$S3_BUCKET" ] && [ -n "$S3_ACCESS_KEY_ID" ] && [ -n "$S3_SECRET_ACCESS_KEY" ] && [ -n "$S3_PUBLIC_BASE_URL" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload reel & cover to public R2/S3 storage
+        id: upload
+        if: steps.render.outputs.status == 'generated' && steps.storage_cfg.outputs.configured == 'true'
+        env:
+          SLUG: ${{ steps.ingest.outputs.slug }}
+          S3_ENDPOINT_URL: ${{ secrets.S3_ENDPOINT_URL }}
+          S3_BUCKET: ${{ secrets.S3_BUCKET }}
+          S3_ACCESS_KEY_ID: ${{ secrets.S3_ACCESS_KEY_ID }}
+          S3_SECRET_ACCESS_KEY: ${{ secrets.S3_SECRET_ACCESS_KEY }}
+          S3_PUBLIC_BASE_URL: ${{ secrets.S3_PUBLIC_BASE_URL }}
+          S3_REGION: ${{ secrets.S3_REGION }}
+        run: |
+          python src/upload_storage.py \
+            --slug "$SLUG" \
+            --video output/reel.mp4 \
+            --cover output/cover.jpg \
+            --github-output "$GITHUB_OUTPUT"
+
+      - name: Update queue status and export catalog
+        env:
+          SLUG: ${{ steps.ingest.outputs.slug }}
+          HAS_PACKAGE: ${{ steps.ingest.outputs.has_package }}
+          RENDER_STATUS: ${{ steps.render.outputs.status }}
+          STORAGE_OK: ${{ steps.storage_cfg.outputs.configured }}
+          VIDEO_URL: ${{ steps.upload.outputs.video_url }}
+          COVER_URL: ${{ steps.upload.outputs.cover_url }}
+          AUTO_APPROVE: ${{ inputs.auto_approve || false }}
+        run: |
+          if [ "$HAS_PACKAGE" != "true" ]; then
+            python src/queue_manager.py update --slug "$SLUG" --status needs_review --last-error "No package image downloaded (provide direct image URLs)"
+          elif [ "$RENDER_STATUS" = "needs_review" ]; then
+            python src/queue_manager.py update --slug "$SLUG" --status needs_review --last-error "Quality check failed after retries"
+          elif [ "$RENDER_STATUS" = "generated" ] && [ "$STORAGE_OK" = "true" ]; then
+            NEXT_STATUS="needs_review"
+            if [ "$AUTO_APPROVE" = "true" ]; then
+              NEXT_STATUS="ready"
+            fi
+            python src/queue_manager.py update \
+              --slug "$SLUG" \
+              --status "$NEXT_STATUS" \
+              --video-url "$VIDEO_URL" \
+              --cover-url "$COVER_URL" \
+              --last-error ""
+          else
+            python src/queue_manager.py update \
+              --slug "$SLUG" \
+              --status needs_review \
+              --last-error "Rendered artifact only (configure S3/R2 secrets for public MP4 URL)"
+          fi
+          python src/queue_manager.py export-catalog --out docs/catalog.json
+
+      - name: Upload workflow artifact for inspection
+        if: steps.render.outputs.status == 'generated' || steps.render.outputs.status == 'needs_review'
+        uses: actions/upload-artifact@v4
+        with:
+          name: reel-${{ steps.ingest.outputs.slug }}
+          path: |
+            output/reel.mp4
+            output/cover.jpg
+            output/caption.txt
+            output/tryon-gpu.png
+            output/anime-cutout.png
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Commit ingested product & queue updates
+        env:
+          SLUG: ${{ steps.ingest.outputs.slug }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add queue.json docs/catalog.json "products/$SLUG"
+          if git diff --cached --quiet; then
+            echo "No changes to commit."
+          else
+            git commit -m "Ingest and queue product: $SLUG"
+            git push origin HEAD:main
+          fi
+
+      - name: Comment result on Issue
+        if: github.event_name == 'issues'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          SLUG: ${{ steps.ingest.outputs.slug }}
+          GARMENT_TYPE: ${{ steps.ingest.outputs.garment_type }}
+          HAS_PACKAGE: ${{ steps.ingest.outputs.has_package }}
+          VIDEO_URL: ${{ steps.upload.outputs.video_url }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          BODY="### Processed \`$SLUG\`
+          - **Garment route:** \`$GARMENT_TYPE\`
+          - **Package image present:** \`$HAS_PACKAGE\`
+          - **Public MP4 URL:** ${VIDEO_URL:-_not uploaded yet (check workflow artifact)_}
+          - **Workflow run:** $RUN_URL
+
+          Review the generated reel. When you are happy with it, change its status in \`queue.json\` from \`needs_review\` to \`ready\` so the scheduled publisher picks it up."
+          gh issue comment "$ISSUE_NUMBER" --body "$BODY"

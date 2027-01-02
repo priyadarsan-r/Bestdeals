@@ -1,0 +1,130 @@
+name: Publish Scheduled Reel
+
+# Uncomment the schedule below ONLY after:
+#   1. R2/S3 secrets (S3_*) and Instagram secrets (IG_USER_ID, IG_ACCESS_TOKEN) are set.
+#   2. You have tested a dry run and a real workflow_dispatch publish.
+#   3. At least one item in queue.json has status: "ready" with a public https:// video_url.
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Verify next ready item & MP4 URL without actually posting"
+        required: false
+        default: true
+        type: boolean
+  # schedule:
+  #   - cron: "30 13 * * *"   # 7:00 PM IST daily
+
+permissions:
+  contents: write
+
+concurrency:
+  group: bestdeals-queue
+  cancel-in-progress: false
+
+jobs:
+  publish-next:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Validate queue.json
+        run: python src/queue_manager.py validate
+
+      - name: Pick next ready item from queue.json
+        id: pick
+        run: |
+          python - <<'PY'
+          import json, os, subprocess, sys
+
+          raw = subprocess.check_output(
+              [sys.executable, "src/queue_manager.py", "next", "--status", "ready", "--format", "json"],
+              text=True,
+          ).strip()
+          item = json.loads(raw) if raw else {}
+          if not item:
+              print("No items with status 'ready' in queue.json. Exiting cleanly.")
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+                  fh.write("found=false\n")
+              raise SystemExit(0)
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write("found=true\n")
+              fh.write(f"slug={item['slug']}\n")
+              fh.write(f"video_url={item.get('video_url', '')}\n")
+              fh.write(f"cover_url={item.get('cover_url', '')}\n")
+              # Multiline-safe caption output
+              fh.write("caption<<__CAPTION_EOF__\n")
+              fh.write(item.get("caption", item["slug"]) + "\n")
+              fh.write("__CAPTION_EOF__\n")
+          print(f"Selected next ready item: {item['slug']}")
+          PY
+
+      - name: Publish Reel to Instagram (Meta Graph API)
+        id: ig
+        if: steps.pick.outputs.found == 'true'
+        env:
+          DRY_RUN: ${{ inputs.dry_run || false }}
+          SLUG: ${{ steps.pick.outputs.slug }}
+          VIDEO_URL: ${{ steps.pick.outputs.video_url }}
+          COVER_URL: ${{ steps.pick.outputs.cover_url }}
+          CAPTION: ${{ steps.pick.outputs.caption }}
+          IG_USER_ID: ${{ secrets.IG_USER_ID }}
+          IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
+          IG_GRAPH_VERSION: ${{ secrets.IG_GRAPH_VERSION }}
+        run: |
+          ARGS=(--video-url "$VIDEO_URL" --caption "$CAPTION" --github-output "$GITHUB_OUTPUT")
+          if [ -n "$COVER_URL" ]; then
+            ARGS+=(--cover-url "$COVER_URL")
+          fi
+          if [ "$DRY_RUN" = "true" ]; then
+            ARGS+=(--dry-run)
+          fi
+          python src/publish_social.py "${ARGS[@]}"
+
+      - name: Mark item posted & refresh catalog
+        if: steps.pick.outputs.found == 'true' && inputs.dry_run != true
+        env:
+          SLUG: ${{ steps.pick.outputs.slug }}
+          IG_MEDIA_ID: ${{ steps.ig.outputs.ig_media_id }}
+          IG_PERMALINK: ${{ steps.ig.outputs.ig_permalink }}
+        run: |
+          python src/queue_manager.py update \
+            --slug "$SLUG" \
+            --mark-posted \
+            --ig-media-id "$IG_MEDIA_ID" \
+            --ig-permalink "$IG_PERMALINK"
+          python src/queue_manager.py export-catalog --out docs/catalog.json
+
+      - name: Record failure in queue.json
+        if: failure() && steps.pick.outputs.found == 'true' && inputs.dry_run != true
+        env:
+          SLUG: ${{ steps.pick.outputs.slug }}
+        run: |
+          python src/queue_manager.py update \
+            --slug "$SLUG" \
+            --status failed \
+            --increment-attempts \
+            --last-error "Scheduled publish failed; check workflow logs"
+
+      - name: Commit queue update
+        if: always() && steps.pick.outputs.found == 'true' && inputs.dry_run != true
+        env:
+          SLUG: ${{ steps.pick.outputs.slug }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add queue.json docs/catalog.json
+          if git diff --cached --quiet; then
+            echo "No queue changes to commit."
+          else
+            git commit -m "Update publish status for: $SLUG"
+            git push origin HEAD:main
+          fi

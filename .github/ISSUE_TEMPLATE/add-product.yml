@@ -1,0 +1,105 @@
+name: Add Product to Reel Queue
+description: Submit a product link or image URLs to generate a vertical affiliate Reel
+title: "[Product]: "
+labels: ["add-product"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Submit a women's fashion product to ingest into `products/`, classify (`saree` vs `kurti`/`dress`/`top`), generate a vertical 9:16 Reel, and add it to `queue.json`.
+
+        **Tip:** Marketplaces often block GitHub Actions IPs from scraping. Providing at least one **Direct image URL** guarantees ingestion succeeds.
+
+  - type: input
+    id: product_name
+    attributes:
+      label: Product name
+      placeholder: Banarasi Silk Saree in Maroon
+    validations:
+      required: true
+
+  - type: input
+    id: slug
+    attributes:
+      label: Slug (optional)
+      description: Lowercase folder name under products/. Leave blank to auto-generate.
+      placeholder: maroon-banarasi-saree
+
+  - type: dropdown
+    id: garment_type
+    attributes:
+      label: Garment type
+      description: Controls workflow routing (`saree` routes to the dedicated saree workflow).
+      options:
+        - auto
+        - dress
+        - kurti
+        - saree
+        - lehenga
+        - top
+        - ethnic
+      default: 0
+
+  - type: input
+    id: source_url
+    attributes:
+      label: Product URL (optional)
+      description: Used for best-effort OpenGraph metadata extraction.
+      placeholder: https://...
+
+  - type: textarea
+    id: image_urls
+    attributes:
+      label: Direct image URLs
+      description: Up to 4 direct image links (one per line). Saved as package.jpg, detail.jpg, flatlay.jpg, tryon.jpg.
+      placeholder: |
+        https://example.com/front.jpg
+        https://example.com/detail.jpg
+
+  - type: input
+    id: affiliate_url
+    attributes:
+      label: Affiliate link
+      placeholder: https://...
+
+  - type: input
+    id: price
+    attributes:
+      label: Price
+      placeholder: Rs 799
+
+  - type: textarea
+    id: description
+    attributes:
+      label: Outfit description
+      description: Describe colour, fabric, neckline, sleeves, embroidery/border, and fit for better AI generation.
+      placeholder: Maroon Banarasi silk saree with gold zari border and woven pallu
+
+  - type: textarea
+    id: details
+    attributes:
+      label: Highlight bullets (one per line)
+      description: Up to 3 short bullets shown in Scene 2 of the free reel template.
+      placeholder: |
+        Gold zari border
+        Includes matching blouse piece
+        Festive ready - Rs 799
+
+  - type: input
+    id: cta
+    attributes:
+      label: Call to action
+      placeholder: LINK IN BIO
+      value: LINK IN BIO
+
+  - type: textarea
+    id: caption
+    attributes:
+      label: Caption (optional)
+      description: Leave blank to auto-generate with affiliate disclosure.
+
+  - type: input
+    id: hashtags
+    attributes:
+      label: Hashtags (optional)
+      placeholder: "#saree #ethnicwear #indianfashion #ad"
